@@ -3,6 +3,14 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { join, dirname, resolve } from 'node:path'
 
+/**
+ * dsh-require-log 的业务边界：
+ * - 每个会话由用户决定是否记录，默认关闭。
+ * - 开启后同时保存 DSH 内部请求单和 provider 实际 HTTP 请求，方便对比两者差异。
+ * - HTTP 抓不到时保留“不可用”标记，不伪造报文。
+ * - 鉴权字段只保留字段名，值用等长星号替换。
+ * - 日志写入失败不得影响模型调用。
+ */
 export const name = 'dsh-require-log'
 export const inject = ['llm', 'sessions', 'agents', 'webServer']
 
@@ -10,6 +18,7 @@ const SCHEMA_VERSION = 1
 const LOG_DIR = '.dsh-require-log'
 const FILE_DIGITS = 6
 const SELF_NAME = 'dsh-require-log'
+// 业务上只掩码鉴权相关字段；正文内容按用户要求原样保留。
 const AUTH_HEADERS = new Set([
   'authorization',
   'proxy-authorization',
@@ -18,12 +27,17 @@ const AUTH_HEADERS = new Set([
 ])
 const SECRET_KEY = /(^|[-_])(api[-_]?key|token|secret|password|credential)([-_]|$)/i
 
+// 编号与回合计数的内存缓存；只在当前进程内使用，落盘后以文件为准。
 const counters = new Map()
 const turnCounters = new Map()
 const als = new AsyncLocalStorage()
 const stateCache = new Map()
 let lastSessionCwd = null
 
+/**
+ * 插件入口：接管每次模型调用、provider HTTP 请求，并提供会话开关的读写接口。
+ * 任何日志或开关异常都只影响记录本身，不改变模型调用结果。
+ */
 export function apply(ctx) {
   const logger = ctx.logger
   const previousFetch = globalThis.fetch
@@ -34,6 +48,7 @@ export function apply(ctx) {
       if (!store) {
         return Reflect.apply(previousFetch, this, [input, init])
       }
+      // 这条 fetch 属于当前正在记录的模型调用，保存 provider 实际发出的请求。
       try {
         const request = await captureHttpRequest(input, init)
         store.httpState.requests.push(request)
@@ -55,6 +70,7 @@ export function apply(ctx) {
 
   ctx.on('llm/stream', (options, next) => captureStream(ctx, options, next, logger))
 
+  // 对话工具栏的“请求日志”开关通过这个同源接口读写。
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/dsh-require-log/state',
@@ -63,6 +79,10 @@ export function apply(ctx) {
   }))
 }
 
+/**
+ * 每次模型调用先判断该会话是否由用户开启。
+ * 关闭、无法归属会话或开关读取失败时直接透传模型流，不产生日志。
+ */
 async function* captureStream(ctx, options, next, logger) {
   let target
   try {
@@ -91,6 +111,12 @@ async function* captureStream(ctx, options, next, logger) {
   yield* runCapture(store, next)
 }
 
+/**
+ * 为一次调用建立两条记录：
+ * - .dsh.json：DSH 自己组装的请求单和完整响应。
+ * - .http.json：provider 实际 HTTP 请求，用于和 DSH 请求单对照。
+ * 主记录先落盘，保证调用中途崩溃也能留下请求现场。
+ */
 async function prepareCapture(ctx, options, logger) {
   const startedAt = Date.now()
   const resolved = resolveMeta(ctx, options)
@@ -148,6 +174,10 @@ async function prepareCapture(ctx, options, logger) {
   return store
 }
 
+/**
+ * 把模型流原样交给调用方，同时收集原始 chunk、usage、结束原因和错误。
+ * 正常结束、报错、取消都会补写最终响应；提前断开也会留下“未完成”状态。
+ */
 async function* runCapture(store, next) {
   const chunks = []
   let firstChunkAt = null
@@ -211,6 +241,11 @@ async function* runCapture(store, next) {
   }
 }
 
+/**
+ * 解析一条模型调用的业务归属：属于哪个会话、哪个根会话、哪个子 agent，
+ * 或者没有会话时由哪个插件发起。
+ * 目录、开关归属和父子关系都由这里决定。
+ */
 function resolveMeta(ctx, options) {
   const sessionId = options.sessionId == null ? null : String(options.sessionId)
   const session = sessionId === null ? undefined : ctx.sessions.get(options.sessionId)
@@ -270,6 +305,10 @@ function resolveMeta(ctx, options) {
   }
 }
 
+/**
+ * 审批判断等没有 sessionId 的调用，靠“发起会话”找到归属。
+ * 找不到发起会话时返回空，让调用方跳过记录。
+ */
 function initiatorSession(ctx) {
   try {
     const agent = ctx.agents.currentInitiator?.()
@@ -285,6 +324,10 @@ function initiatorSession(ctx) {
   }
 }
 
+/**
+ * 决定这次调用应该检查哪个会话的开关、日志写到哪个工作区。
+ * 会话开关按根会话生效，子 agent 跟随根会话。
+ */
 function captureSession(ctx, options) {
   if (options.sessionId != null) {
     const session = ctx.sessions.get(options.sessionId)
@@ -316,11 +359,18 @@ function captureSession(ctx, options) {
   }
 }
 
+/**
+ * 开关默认关闭：没有状态文件、没有该会话记录或读取失败都按关闭处理。
+ */
 async function isSessionEnabled(target) {
   const state = await loadSessionState(target.cwd)
   return state.sessions[target.stateSessionId] === true
 }
 
+/**
+ * 开关状态按工作区保存，跟随项目目录而不是全局 profile。
+ * 文件损坏时回到“全部关闭”，避免误记录。
+ */
 async function loadSessionState(cwd) {
   const workspace = resolve(cwd)
   const cached = stateCache.get(workspace)
@@ -342,6 +392,9 @@ async function loadSessionState(cwd) {
   return state
 }
 
+/**
+ * 只保存会话开关，不保存任何模型内容。
+ */
 async function saveSessionState(cwd, state) {
   const workspace = resolve(cwd)
   const file = join(workspace, LOG_DIR, 'session-state.json')
@@ -349,6 +402,9 @@ async function saveSessionState(cwd, state) {
   await writeFile(file, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
 }
 
+/**
+ * 找到会话所在工作区，开关文件和日志目录都写在这里。
+ */
 function sessionCwd(ctx, sessionId) {
   const session = ctx.sessions.get(sessionId)
   return resolve(
@@ -359,12 +415,20 @@ function sessionCwd(ctx, sessionId) {
   )
 }
 
+/**
+ * 子 agent 的开关由根会话决定，目录仍保留子 agent 自己的层级。
+ */
 function rootSessionId(ctx, sessionId) {
   const session = ctx.sessions.get(sessionId)
   if (session === undefined) return sessionId
   return String((sessionChain(ctx, session)[0] ?? session).id)
 }
 
+/**
+ * “请求日志”开关的读写接口：
+ * GET 返回当前会话是否开启，POST 修改并持久化。
+ * 只接受当前页面的同源请求，避免其他本地页面误改。
+ */
 async function handleStateRoute(ctx, request, response) {
   try {
     const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
@@ -407,6 +471,9 @@ async function handleStateRoute(ctx, request, response) {
   }
 }
 
+/**
+ * 读取前端提交的开关值。
+ */
 async function readRequestBody(request) {
   let body = ''
   for await (const chunk of request) {
@@ -415,6 +482,9 @@ async function readRequestBody(request) {
   return body
 }
 
+/**
+ * 开关状态不缓存，页面每次读取都拿到最新结果。
+ */
 function sendJson(response, value, status = 200) {
   response.statusCode = status
   response.setHeader('content-type', 'application/json; charset=utf-8')
@@ -422,6 +492,9 @@ function sendJson(response, value, status = 200) {
   response.end(JSON.stringify(value))
 }
 
+/**
+ * 开关接口只服务当前 DSH 页面；跨站请求直接拒绝。
+ */
 function isSameOriginHeaders(headers) {
   if (headers['sec-fetch-site'] === 'cross-site') return false
   const origin = headers.origin
@@ -435,6 +508,10 @@ function isSameOriginHeaders(headers) {
   }
 }
 
+/**
+ * 没有 sessionId 的调用（例如审批判断）从调用栈识别发起插件。
+ * 识别不到时保留原始栈帧，日志里写 _unknown。
+ */
 function detectCaller() {
   const limit = Error.stackTraceLimit
   Error.stackTraceLimit = 50
@@ -451,6 +528,9 @@ function detectCaller() {
   }
 }
 
+/**
+ * 从调用栈里找插件包名；跳过 DSH 自身和本插件，避免把日志算到自己头上。
+ */
 function pluginFromFrames(frames) {
   for (const frame of frames) {
     const match = frame.match(/(?:file:\/\/\/)?([A-Za-z]:[\\/][^():]+|\/[^():]+)/)
@@ -479,12 +559,18 @@ function pluginFromFrames(frames) {
   return null
 }
 
+/**
+ * 目录只取插件短名，完整包名仍保留在 meta.plugin。
+ */
 function pluginDirName(plugin) {
   if (plugin === null) return '_unknown'
   const parts = plugin.split('/')
   return parts[parts.length - 1] || '_unknown'
 }
 
+/**
+ * 从当前会话一路向上找到根会话，用于目录层级和开关归属。
+ */
 function sessionChain(ctx, session) {
   const chain = [session]
   const seen = new Set([String(session.id)])
@@ -501,6 +587,9 @@ function sessionChain(ctx, session) {
   return chain
 }
 
+/**
+ * 回合号只用于记录上下文；拿不到时标记为空，不影响日志写入。
+ */
 function safeTurn(ctx, session) {
   try {
     const turn = ctx.agents.turnBoundaryOf(session).lastTurn
@@ -510,6 +599,10 @@ function safeTurn(ctx, session) {
   }
 }
 
+/**
+ * 每次调用占一个递增编号；进程重启后从已有文件继续，避免覆盖旧日志。
+ * 兼容用户手动改成的 .dsh.json 以及旧的 .json 编号。
+ */
 async function allocateIndex(directory) {
   let state = counters.get(directory)
   if (state === undefined) {
@@ -537,6 +630,9 @@ async function allocateIndex(directory) {
   return index
 }
 
+/**
+ * 同一回合内的调用序号，方便看一条用户消息里实际发生了几次模型调用。
+ */
 function nextCallIndexInTurn(sessionId, turn) {
   if (turn === null) return null
   const key = `${sessionId ?? '_agentless'}:${turn}`
@@ -545,6 +641,9 @@ function nextCallIndexInTurn(sessionId, turn) {
   return next
 }
 
+/**
+ * 保存 DSH 自己组装的请求单；它与 provider HTTP 报文分开保存。
+ */
 function buildDshRequest(options) {
   return {
     layer: 'dsh',
@@ -564,6 +663,10 @@ function buildDshRequest(options) {
   }
 }
 
+/**
+ * 把流式 chunk 还原成可读响应，同时保留原始 chunk 供逐段排查。
+ * 没有 block-end 的异常流也尽量从增量里恢复文本和推理内容。
+ */
 function buildResponse({ chunks, finishReason, replayState, usage, thrown }) {
   const blocks = []
   for (const chunk of chunks) {
@@ -613,6 +716,10 @@ function buildResponse({ chunks, finishReason, replayState, usage, thrown }) {
   }
 }
 
+/**
+ * 抓 provider 实际发出的 HTTP 请求；这是与 DSH 请求单对照的另一半。
+ * 请求体尽量还原为 JSON，读取不了的流只记录类型标记。
+ */
 async function captureHttpRequest(input, init) {
   const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
   const url = request === null ? String(input) : request.url
@@ -647,6 +754,9 @@ async function captureHttpRequest(input, init) {
   }
 }
 
+/**
+ * 请求头统一成普通对象；鉴权值稍后会做等长掩码。
+ */
 function headersToObject(headers) {
   if (headers == null) return {}
   if (typeof Headers !== 'undefined' && headers instanceof Headers) {
@@ -657,6 +767,9 @@ function headersToObject(headers) {
   return {}
 }
 
+/**
+ * 尽量把请求体还原成文本；无法读取的流不强行消费。
+ */
 async function bodyToText(body) {
   if (body == null) return null
   if (typeof body === 'string') return body
@@ -677,6 +790,9 @@ async function bodyToText(body) {
   return String(body)
 }
 
+/**
+ * 鉴权字段保留字段名，值替换为等长星号，避免日志泄露凭证。
+ */
 function maskHeaders(headers) {
   const output = {}
   for (const [key, value] of Object.entries(headers)) {
@@ -685,23 +801,35 @@ function maskHeaders(headers) {
   return output
 }
 
+/**
+ * 识别常见的鉴权头和密钥类字段。
+ */
 function isSecretHeader(key) {
   const lower = key.toLowerCase()
   return AUTH_HEADERS.has(lower) || SECRET_KEY.test(lower)
 }
 
+/**
+ * 掩码长度与原值一致，便于对照字段结构但不暴露内容。
+ */
 function maskValue(value) {
   if (Array.isArray(value)) return value.map(maskValue)
   const text = typeof value === 'string' ? value : JSON.stringify(value) ?? String(value)
   return '*'.repeat(text.length)
 }
 
+/**
+ * 一个模型调用可能产生多次 HTTP 请求，按顺序补写 .http.json。
+ */
 function scheduleHttpWrite(store) {
   store.httpWrite = store.httpWrite
     .then(() => writeHttp(store))
     .catch(() => {})
 }
 
+/**
+ * HTTP 附件只负责 provider 请求；抓不到时明确标记为不可用，不伪造。
+ */
 async function writeHttp(store) {
   const document = {
     schema_version: SCHEMA_VERSION,
@@ -718,6 +846,9 @@ async function writeHttp(store) {
   await writeJson(store.httpFile, document, store.logger)
 }
 
+/**
+ * 日志写入失败只记录插件错误，不影响模型调用。
+ */
 async function writeJson(file, data, logger) {
   try {
     await mkdir(dirname(file), { recursive: true })
@@ -727,6 +858,9 @@ async function writeJson(file, data, logger) {
   }
 }
 
+/**
+ * 任何日志错误都不能冒泡到模型调用链。
+ */
 function logCaptureError(logger, phase, error) {
   try {
     const detail = error instanceof Error
@@ -738,10 +872,17 @@ function logCaptureError(logger, phase, error) {
   }
 }
 
+/**
+ * 用哈希快速比较多次请求的 system prompt 是否变化。
+ */
 function hashText(text) {
   return createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')
 }
 
+/**
+ * DSH 会把 system prompt 放进 system/developer 消息里，
+ * 这里按业务语义合并后再计算哈希。
+ */
 function systemPromptText(options) {
   const parts = []
   if (typeof options.system === 'string' && options.system.length > 0) {
@@ -763,11 +904,17 @@ function messageText(content) {
     .join('')
 }
 
+/**
+ * 会话 ID 和插件名可能带路径字符，转换成安全目录名。
+ */
 function safeSegment(value) {
   const text = String(value ?? '')
   return text.replace(/[^A-Za-z0-9._-]/g, '_') || '_'
 }
 
+/**
+ * 日志必须可读且可序列化；循环引用和特殊对象转成明确标记。
+ */
 function jsonSafe(value, seen = new WeakSet()) {
   if (value === null) return null
   if (typeof value === 'string' || typeof value === 'boolean') return value

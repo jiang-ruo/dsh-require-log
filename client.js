@@ -4,18 +4,24 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
 
+    /**
+     * 会话输入框旁的“请求日志”开关。
+     * 用户决定当前会话是否记录；默认关闭，点击后立即反馈，保存失败则回滚。
+     */
     function RequestLogSwitch(props) {
       const sessionId = props.sessionId
       const [enabled, setEnabled] = React.useState(false)
       const [loading, setLoading] = React.useState(true)
       const [error, setError] = React.useState(false)
       const mounted = React.useRef(true)
+      // 用户点过之后，慢返回的初始读取不能覆盖用户选择。
       const touched = React.useRef(false)
 
       React.useEffect(() => () => {
         mounted.current = false
       }, [])
 
+      // 打开会话时读取开关状态；读取失败按关闭处理，避免误记录。
       React.useEffect(() => {
         if (sessionId === undefined || sessionId === null) return
         let cancelled = false
@@ -40,6 +46,7 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId])
 
+      // 先本地切换让用户马上看到结果，再保存到 Host；失败时回滚并提示。
       const toggle = React.useCallback(() => {
         if (sessionId === undefined || sessionId === null) return
         touched.current = true
@@ -73,6 +80,7 @@ window.__ModuleLoader__.load({
 
       if (sessionId === undefined || sessionId === null) return null
 
+      // 开关紧邻权限管理，文案固定为“请求日志”。
       return h('span', {
         style: {
           display: 'inline-flex',
@@ -123,6 +131,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       apply(ctx) {
+        // 注册到输入框左侧工具栏，位于权限管理旁边。
         ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
           name: 'conversation.input.left',
           id: 'dsh-require-log:switch',

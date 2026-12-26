@@ -1,3 +1,4 @@
+# 把 dsh-require-log 挂进当前 DSH profile；启用后由用户在会话里打开记录开关。
 - insert:
     - id: dsh-require-log
       name: 'dsh-require-log'
