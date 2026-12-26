@@ -31,7 +31,7 @@ export function apply(ctx) {
   if (typeof previousFetch === 'function') {
     const wrappedFetch = async function (input, init) {
       const store = als.getStore()
-      if (!store || !store.captureHttp) {
+      if (!store) {
         return Reflect.apply(previousFetch, this, [input, init])
       }
       try {
@@ -102,11 +102,8 @@ async function prepareCapture(ctx, options, logger) {
   )
   const callIndex = await allocateIndex(sessionDir)
   const fileBase = String(callIndex).padStart(FILE_DIGITS, '0')
-  const mainFile = join(sessionDir, `${fileBase}.json`)
+  const mainFile = join(sessionDir, `${fileBase}.dsh.json`)
   const httpFile = join(sessionDir, `${fileBase}.http.json`)
-  const captureHttp = resolved.rootTurn !== null
-    && resolved.rootTurn >= 1
-    && resolved.rootTurn <= 3
   const recordId = `${resolved.dirIds.map(safeSegment).join('/')}:${fileBase}`
   const callIndexInTurn = nextCallIndexInTurn(resolved.sessionId, resolved.turn)
   const meta = {
@@ -137,7 +134,6 @@ async function prepareCapture(ctx, options, logger) {
   const store = {
     startedAt,
     mainFile,
-    captureHttp,
     recordId,
     meta,
     record,
@@ -148,7 +144,7 @@ async function prepareCapture(ctx, options, logger) {
   }
 
   await writeJson(mainFile, record, logger)
-  if (captureHttp) await writeHttp(store)
+  await writeHttp(store)
   return store
 }
 
@@ -163,12 +159,10 @@ async function* runCapture(store, next) {
   let completed = false
 
   try {
-    const stream = store.captureHttp ? als.run(store, () => next()) : next()
+    const stream = als.run(store, () => next())
     iterator = stream[Symbol.asyncIterator]()
     while (true) {
-      const item = store.captureHttp
-        ? await als.run(store, () => iterator.next())
-        : await iterator.next()
+      const item = await als.run(store, () => iterator.next())
       if (item.done) {
         completed = true
         break
@@ -209,10 +203,8 @@ async function* runCapture(store, next) {
       })
       store.record.stream_chunks = jsonSafe(chunks)
       await writeJson(store.mainFile, store.record, store.logger)
-      if (store.captureHttp) {
-        await store.httpWrite
-        await writeHttp(store)
-      }
+      await store.httpWrite
+      await writeHttp(store)
     } catch (error) {
       logCaptureError(store.logger, 'finalize', error)
     }
@@ -256,11 +248,7 @@ function resolveMeta(ctx, options) {
     cwd,
     dirIds,
     sessionId,
-    rootTurn,
     turn,
-    plugin,
-    caller,
-    initiator,
     meta: {
       session_id: sessionId,
       root_session_id: root === undefined ? sessionId : String(root.id),
@@ -534,7 +522,7 @@ async function allocateIndex(directory) {
         const names = await readdir(directory)
         let max = 0
         for (const name of names) {
-          const match = /^(\d{6})\.json$/.exec(name)
+          const match = /^(\d{6})(?:\.dsh)?\.json$/.exec(name)
           if (match !== null) max = Math.max(max, Number(match[1]))
         }
         state.next = max + 1

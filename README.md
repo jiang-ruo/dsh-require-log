@@ -35,17 +35,18 @@ dsh plugin --profile <profile> add github:<owner>/dsh-require-log#v1.0.0
 根会话：
 
 ```text
-000001.json
+000001.dsh.json
 000001.http.json
 ```
 
 子 agent：
 
 ```text
-sessions/<root_session_id>/<child_session_id>/000001.json
+sessions/<root_session_id>/<child_session_id>/000001.dsh.json
+sessions/<root_session_id>/<child_session_id>/000001.http.json
 ```
 
-一次模型调用一个主记录；前 3 个用户回合内的调用额外写 `.http.json`。不自动删除，手动清理。
+一次模型调用一个主记录 + 一个 `.http.json` HTTP 附件。HTTP 附件抓不到时写 `available: false`，不伪造。不自动删除，手动清理。
 
 ## 记录内容
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-require-log",
-  "version": "1.0.0",
+  "version": "0.0.2",
   "description": "Records every DSH model request and response under the workspace for debugging.",
   "type": "module",
   "main": "index.js",
