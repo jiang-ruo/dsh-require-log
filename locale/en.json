@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Require log",
+    "description": "Records every DSH model request and response under the workspace for debugging."
+  }
+}
