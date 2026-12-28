@@ -30,7 +30,7 @@ dsh plugin --profile <profile> add github:<owner>/dsh-require-log#v1.0.0
 <workspace>/.dsh-require-log/sessions/<root_session_id>/
 ```
 
-每个会话的输入框工具栏有“请求日志”switch，默认关闭。开启后该会话才记录；关闭立即停止。子 agent 跟随根会话开关。开关状态保存在 `<workspace>/.dsh-require-log/session-state.json`。
+每个会话的输入框工具栏有“请求日志”switch，默认关闭。开启后该会话才记录；关闭立即停止。子会话跟随根会话开关。开关状态保存在 `<workspace>/.dsh-require-log/session-state.json`。
 
 根会话：
 
@@ -39,12 +39,14 @@ dsh plugin --profile <profile> add github:<owner>/dsh-require-log#v1.0.0
 000001.http.json
 ```
 
-子 agent：
+子会话统一挂在根会话目录下，目录名带来源前缀：
 
 ```text
-sessions/<root_session_id>/<child_session_id>/000001.dsh.json
-sessions/<root_session_id>/<child_session_id>/000001.http.json
+sessions/<root_session_id>/<source>-<child_session_id>/000001.dsh.json
+sessions/<root_session_id>/<source>-<child_session_id>/000001.http.json
 ```
+
+`<source>` 取会话的 `origin`：`subagent`（子 agent）、`side`（侧边对话）、`rewind`（旧版回退会话）。没有 `origin` 但有父会话的记 `unknown`——历史遗留的 fork 和没写 `origin` 的插件都落在这里。根会话用裸会话 ID，没有前缀。
 
 一次模型调用一个主记录 + 一个 `.http.json` HTTP 附件。HTTP 附件抓不到时写 `available: false`，不伪造。不自动删除，手动清理。
 

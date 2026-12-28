@@ -266,18 +266,15 @@ function resolveMeta(ctx, options) {
   )
   if (session !== undefined) lastSessionCwd = cwd
   const dirIds = chain.length > 0
-    ? chain.map(item => String(item.id))
-    : sessionId === null
-      ? [pluginDirName(plugin)]
-      : [sessionId]
+    ? chain.map(dirSegment)
+    : [pluginDirName(plugin)]
   const parentSessionId = session?.header?.parentSession == null
     ? null
     : String(session.header.parentSession)
+  const origin = session?.header?.origin ?? null
   const agent = session === undefined
     ? (plugin === null ? 'agentless' : 'plugin')
-    : parentSessionId !== null || session.header?.origin === 'subagent'
-      ? 'subagent'
-      : 'main'
+    : origin ?? (parentSessionId === null ? 'main' : 'unknown')
 
   return {
     cwd,
@@ -289,6 +286,7 @@ function resolveMeta(ctx, options) {
       root_session_id: root === undefined ? sessionId : String(root.id),
       parent_session_id: parentSessionId,
       agent,
+      origin,
       plugin,
       initiator_session_id: initiator?.id ?? null,
       turn_index: turn,
@@ -566,6 +564,18 @@ function pluginDirName(plugin) {
   if (plugin === null) return '_unknown'
   const parts = plugin.split('/')
   return parts[parts.length - 1] || '_unknown'
+}
+
+/**
+ * 子会话目录统一加来源前缀，不再按 origin 分支写多套规则：
+ * 没有父会话的是根会话，用裸会话 ID；有父会话的用 `<来源>-<会话 ID>`。
+ * 来源取 header.origin（subagent / side / rewind），缺失记 unknown，
+ * 覆盖历史遗留的 fork 和其它没有写 origin 的插件建的子会话。
+ */
+function dirSegment(session) {
+  const id = String(session.id)
+  if (session.header?.parentSession == null) return id
+  return `${session.header?.origin ?? 'unknown'}-${id}`
 }
 
 /**

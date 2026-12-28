@@ -1,6 +1,6 @@
 {
   "name": "dsh-require-log",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "description": "Records every DSH model request and response under the workspace for debugging.",
   "type": "module",
   "main": "index.js",
@@ -29,7 +29,7 @@
   "license": "MIT",
   "engines": {
     "node": ">=22.19.0",
-    "dsh": "^0.3.0-rc.4"
+    "dsh": "^0.4.0-rc.1"
   },
   "dsh": {
     "bundle": {
